@@ -351,6 +351,7 @@ footer{
     <div id="banniere" class="banniere" role="status" hidden></div>
     <div id="barreGestion" class="barre-gestion" hidden>
       <p><strong>Mode gestion actif.</strong> Utilisez « Modifier » ou « Supprimer » en bas de chaque tuile. Les codes d’accès restent masqués tant que vous ne cliquez pas sur l’œil.</p>
+      <button id="btnJournal" class="btn" type="button">Copier le journal des essais</button>
       <button id="btnFinGestion" class="btn" type="button">Terminer la gestion</button>
     </div>
 
@@ -530,6 +531,7 @@ footer{
   const CLE_RECENTS = 'portail.recents.v1';
   const CLE_ALERTES = 'portail.alertes.v1';
   const CLE_SESSION = 'portail.cle.session';
+  const CLE_JOURNAL = 'portail.journal.v1';
   const DUREE_CODE_VISIBLE_MS = 10000;
 
   /* Instantané du catalogue au moment de la livraison. Il ne sert que si la
@@ -859,15 +861,21 @@ footer{
     if (!URL_CATALOGUE) throw new Error('La table de données n’est pas connectée.');
     const ctl = new AbortController();
     const minuteur = setTimeout(() => ctl.abort(), 45000);
+    const corps = JSON.stringify(Object.assign({ action, cle: etat.cle }, charge || {}));
+    const debut = performance.now();
+    etat.mesure = { ms: 0, octets: new Blob([corps]).size };
     let rep;
     try {
       rep = await fetch(URL_CATALOGUE, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify(Object.assign({ action, cle: etat.cle }, charge || {})),
+        body: corps,
         signal: ctl.signal
       });
+      etat.mesure.ms = Math.round(performance.now() - debut);
     } catch (e) {
+      etat.mesure.ms = Math.round(performance.now() - debut);
+      etat.mesure.erreur = (e && e.name ? e.name : 'Erreur') + ' : ' + (e && e.message ? e.message : '');
       const cause = e && e.name === 'AbortError' ? 'délai dépassé' : 'réponse non reçue : connexion coupée ou accès bloqué';
       const err = new Error('Impossible de joindre la table de données (' + cause + ').');
       err.reseau = true;
@@ -1371,6 +1379,36 @@ footer{
     }
   }
 
+  /* ---- Journal des essais d’enregistrement (aide au diagnostic) ---- */
+  function lireJournal() {
+    try { const v = JSON.parse(stock.lire(CLE_JOURNAL) || '[]'); return Array.isArray(v) ? v : []; } catch (e) { return []; }
+  }
+  function noterEssai(entree) {
+    stock.ecrire(CLE_JOURNAL, JSON.stringify(lireJournal().concat([entree]).slice(-60)));
+  }
+  async function copierJournal() {
+    const l = lireJournal();
+    if (!l.length) { toast('Le journal est vide : aucun enregistrement n’a encore été tenté.'); return; }
+    const texte = ['Journal des essais · ' + new Date().toISOString() + ' · ' + (navigator.onLine ? 'en ligne' : 'hors ligne'),
+      navigator.userAgent, 'heure\taction\ttuile\tchamps modifiés\toctets\tdurée ms\trésultat\tdétail navigateur']
+      .concat(l.map((e) => [e.t, e.action, e.tuile, e.champs, e.octets, e.ms, e.res, e.det || ''].join('\t'))).join('\n');
+    toast((await copier(texte)) ? 'Journal copié : collez-le dans votre message.' : 'Copie impossible.');
+  }
+  function champsModifies(orig, n) {
+    if (!orig) return 'nouvelle tuile';
+    const b = orig.brut;
+    const code = (etat.codes && etat.codes[orig.cleServeur]) || '';
+    const liste = [
+      ['nom', orig.nom, n.nom], ['theme', orig.theme, n.theme], ['format', orig.format, n.format],
+      ['description', orig.description, n.description], ['acces', TYPES[orig.type].valeur, n.acces],
+      ['lien_formateur', b.lien_formateur, n.lien_formateur], ['lien_stagiaire', b.lien_stagiaire, n.lien_stagiaire],
+      ['duree', orig.duree, n.duree], ['groupe', orig.groupe, n.groupe], ['formation', orig.formation, n.formation],
+      ['statut', orig.statut, n.statut], ['a_la_une', orig.une ? 'Oui' : '', n.a_la_une], ['code', code, n.code]
+    ];
+    const clair = (x) => String(x == null ? '' : x).trim();
+    return liste.filter((c) => clair(c[1]) !== clair(c[2])).map((c) => c[0]).join(', ') || '(aucun)';
+  }
+
   /* Après une réponse perdue, relit le catalogue pour savoir si l’action a quand même abouti. */
   async function actionAboutie(action, charge) {
     await pause(1500);
@@ -1541,6 +1579,8 @@ footer{
     bouton.textContent = 'Enregistrement…';
     const action = ficheCible ? 'modifier' : 'ajouter';
     const charge = ficheCible ? { id: ficheCible.cleServeur, app } : { app };
+    const champs = champsModifies(ficheCible, app);
+    let resultat = 'ok';
     try {
       let confirme = true;
       try {
@@ -1548,8 +1588,9 @@ footer{
       } catch (e) {
         if (!e.reseau) throw e;
         bouton.textContent = 'Vérification…';
-        if (!(await actionAboutie(action, charge))) throw e;
+        if (!(await actionAboutie(action, charge))) { resultat = 'ÉCHEC réseau, rien enregistré'; throw e; }
         confirme = false;
+        resultat = 'réponse perdue mais enregistré';
       }
       etat.codes = null;
       fermerDialogue($('dlgFiche'));
@@ -1557,9 +1598,15 @@ footer{
         + (confirme ? '' : ' (La confirmation du serveur est arrivée en retard : la modification est bien enregistrée.)'));
       if (confirme && !(await rafraichir())) toast('Enregistré. Rechargez la page pour afficher la modification.');
     } catch (e) {
+      if (resultat === 'ok') resultat = 'erreur : ' + (e.message || '?');
       if (erreurDeCle(e)) { fermerDialogue($('dlgFiche')); }
       else erreurFormulaire((e.message || 'L’enregistrement a échoué.') + (e.reseau ? ' La modification n’a pas été enregistrée.' : ''));
     } finally {
+      noterEssai({
+        t: new Date().toISOString(), action, tuile: ficheCible ? ficheCible.cleServeur : slug(f.nom), champs,
+        octets: etat.mesure ? etat.mesure.octets : '', ms: etat.mesure ? etat.mesure.ms : '', res: resultat,
+        det: etat.mesure && etat.mesure.erreur ? etat.mesure.erreur : ''
+      });
       bouton.disabled = false;
       bouton.textContent = libelle;
     }
@@ -1615,6 +1662,7 @@ footer{
   $('btnAlea').addEventListener('click', auHasard);
   $('btnGerer').addEventListener('click', basculerGestion);
   $('btnFinGestion').addEventListener('click', () => definirGestion(false));
+  $('btnJournal').addEventListener('click', copierJournal);
   $('btnAjout').addEventListener('click', () => ouvrirFiche(null));
   $('ficheAnnuler').addEventListener('click', () => fermerDialogue($('dlgFiche')));
   $('formFiche').addEventListener('submit', envoyerFiche);

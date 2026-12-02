@@ -858,7 +858,7 @@ footer{
   async function appeler(action, charge) {
     if (!URL_CATALOGUE) throw new Error('La table de données n’est pas connectée.');
     const ctl = new AbortController();
-    const minuteur = setTimeout(() => ctl.abort(), 20000);
+    const minuteur = setTimeout(() => ctl.abort(), 45000);
     let rep;
     try {
       rep = await fetch(URL_CATALOGUE, {
@@ -868,7 +868,10 @@ footer{
         signal: ctl.signal
       });
     } catch (e) {
-      throw new Error('Impossible de joindre la table de données. Vérifiez la connexion.');
+      const cause = e && e.name === 'AbortError' ? 'délai dépassé' : 'réponse non reçue : connexion coupée ou accès bloqué';
+      const err = new Error('Impossible de joindre la table de données (' + cause + ').');
+      err.reseau = true;
+      throw err;
     } finally {
       clearTimeout(minuteur);
     }
@@ -1368,6 +1371,21 @@ footer{
     }
   }
 
+  /* Après une réponse perdue, relit le catalogue pour savoir si l’action a quand même abouti. */
+  async function actionAboutie(action, charge) {
+    await pause(1500);
+    if (!(await rafraichir())) return false;
+    if (action === 'supprimer') return !etat.apps.some((a) => a.cleServeur === charge.id);
+    if (action === 'ajouter') return etat.apps.some((a) => a.cleServeur === slug(charge.app.nom));
+    const a = etat.apps.find((x) => x.cleServeur === charge.id);
+    if (!a) return false;
+    const b = a.brut, n = charge.app;
+    const meme = (x, y) => String(x == null ? '' : x).trim() === String(y == null ? '' : y).trim();
+    return meme(a.nom, n.nom) && meme(a.format, n.format) && meme(a.description, n.description)
+      && meme(TYPES[a.type].valeur, n.acces) && meme(b.lien_formateur, n.lien_formateur) && meme(b.lien_stagiaire, n.lien_stagiaire)
+      && meme(a.duree, n.duree) && meme(a.groupe, n.groupe) && meme(a.formation, n.formation) && meme(a.statut, n.statut);
+  }
+
   /* ================= Formulaire d’ajout / modification ================= */
   let ficheCible = null;   /* tuile en cours de modification, ou null pour un ajout */
 
@@ -1521,16 +1539,26 @@ footer{
     const libelle = bouton.textContent;
     bouton.disabled = true;
     bouton.textContent = 'Enregistrement…';
+    const action = ficheCible ? 'modifier' : 'ajouter';
+    const charge = ficheCible ? { id: ficheCible.cleServeur, app } : { app };
     try {
-      if (ficheCible) await appeler('modifier', { id: ficheCible.cleServeur, app });
-      else await appeler('ajouter', { app });
+      let confirme = true;
+      try {
+        await appeler(action, charge);
+      } catch (e) {
+        if (!e.reseau) throw e;
+        bouton.textContent = 'Vérification…';
+        if (!(await actionAboutie(action, charge))) throw e;
+        confirme = false;
+      }
       etat.codes = null;
       fermerDialogue($('dlgFiche'));
-      toast('« ' + f.nom + ' » ' + (ficheCible ? 'est mise à jour.' : 'est ajoutée à la bibliothèque.'));
-      if (!(await rafraichir())) toast('Enregistré. Rechargez la page pour afficher la modification.');
+      toast('« ' + f.nom + ' » ' + (ficheCible ? 'est mise à jour.' : 'est ajoutée à la bibliothèque.')
+        + (confirme ? '' : ' (La confirmation du serveur est arrivée en retard : la modification est bien enregistrée.)'));
+      if (confirme && !(await rafraichir())) toast('Enregistré. Rechargez la page pour afficher la modification.');
     } catch (e) {
       if (erreurDeCle(e)) { fermerDialogue($('dlgFiche')); }
-      else erreurFormulaire(e.message || 'L’enregistrement a échoué.');
+      else erreurFormulaire((e.message || 'L’enregistrement a échoué.') + (e.reseau ? ' La modification n’a pas été enregistrée.' : ''));
     } finally {
       bouton.disabled = false;
       bouton.textContent = libelle;
@@ -1546,7 +1574,8 @@ footer{
       d.removeEventListener('close', fin);
       if (d.returnValue !== 'ok') return;
       try {
-        await appeler('supprimer', { id: app.cleServeur });
+        try { await appeler('supprimer', { id: app.cleServeur }); }
+        catch (e) { if (!e.reseau || !(await actionAboutie('supprimer', { id: app.cleServeur }))) throw e; }
         etat.codes = null;
         toast('« ' + app.nom + ' » est supprimée (copie conservée dans l’onglet Corbeille).');
         if (!(await rafraichir())) toast('Supprimée. Rechargez la page pour actualiser la liste.');
